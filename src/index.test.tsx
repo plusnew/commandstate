@@ -1,14 +1,15 @@
 import { expect } from "@esm-bundle/chai";
 import { batch, computed, effect, signal } from "@preact/signals-core";
-import {
-  createBranch,
-  createCacheBreaker,
-  createEntity,
-  createRepository,
-} from "./index";
+import { createRepository, type Reducer } from "./index";
+
+async function flushPromises() {
+  // Allow both the promise handlers and their scheduled batch to finish.
+  await Promise.resolve();
+  await Promise.resolve();
+}
 
 describe("api", () => {
-  it("repository and branch handling", () => {
+  it("repository and branch handling", async () => {
     const repositoryCommands = signal<unknown[]>([]);
     const branchCommands = signal<unknown[]>([]);
     class Increment {
@@ -18,29 +19,36 @@ describe("api", () => {
       }
     }
 
-    const entity = createEntity<{ id: number; value: number }, { id: number }>({
-      mount: ({ parameter }) =>
-        signal({ id: parameter.id, value: parameter.id }),
-      reduce: ({ state, command, parameter }) => {
-        if (
-          command instanceof Increment &&
-          command.payload.id === parameter.id
-        ) {
-          return { id: state.id, value: state.value + 1 };
-        }
-        return state;
-      },
-    });
+    const entity = (parameter: { id: number }) =>
+      Promise.resolve({ id: parameter.id, value: parameter.id });
 
-    const repository = createRepository(repositoryCommands);
-    const branch = createBranch(repository, branchCommands);
-    const firstNested = computed(() =>
-      entity(branch, {
-        id: 1,
-      })
+    const reducer: Reducer<typeof entity> = ({ state, command, parameter }) => {
+      if (command instanceof Increment && command.payload.id === parameter.id) {
+        return { id: state.id, value: state.value + 1 };
+      }
+      return state;
+    };
+
+    const repository = createRepository(repositoryCommands).addReducer(
+      entity,
+      reducer
     );
-    const secondNested = computed(() => entity(branch, { id: 3 }));
-    const firstNotNested = computed(() => entity(repository, { id: 1 }));
+    const branch = repository.createBranch(branchCommands);
+    const firstNested = computed(() =>
+      branch.query(entity, { id: 1 }).unwrapOrElse(() => undefined)
+    );
+    const secondNested = computed(() =>
+      branch.query(entity, { id: 3 }).unwrapOrElse(() => undefined)
+    );
+    const firstNotNested = computed(() =>
+      repository.query(entity, { id: 1 }).unwrapOrElse(() => undefined)
+    );
+
+    expect(firstNested.value).to.equal(undefined);
+    expect(secondNested.value).to.equal(undefined);
+    expect(firstNotNested.value).to.equal(undefined);
+
+    await flushPromises();
 
     let firstNestedExpectedResult = 1;
     let firstNestedEffectCounter = 0;
@@ -95,22 +103,21 @@ describe("api", () => {
     disconnectFirstNotNested();
   });
 
-  it("cachebreaker", () => {
+  it("cachebreaker", async () => {
     const repositoryCommands = signal<unknown[]>([]);
     let entityResultExpectedResult = 5;
     let entityResultEffectCounter = 0;
-    const entity = createEntity<{ id: number; value: number }, { id: number }>({
-      mount: ({ parameter }) =>
-        signal({
-          id: parameter.id,
-          value: entityResultExpectedResult,
-        }),
-      reduce: ({ state }) => {
-        return state;
-      },
-    });
+
+    const entity = (parameter: { id: number }) =>
+      Promise.resolve({ id: parameter.id, value: entityResultExpectedResult });
+
     const repository = createRepository(repositoryCommands);
-    const entityResult = computed(() => entity(repository, { id: 1 }));
+    const entityResult = computed(() =>
+      repository.query(entity, { id: 1 }).unwrapOrElse(() => undefined)
+    );
+
+    expect(entityResult.value).to.equal(undefined);
+    await flushPromises();
 
     const disconnectEntityResultDisconnect = effect(() => {
       entityResultEffectCounter++;
@@ -122,10 +129,15 @@ describe("api", () => {
 
     expect(entityResultEffectCounter).to.equal(1);
 
-    const cachebreaker = createCacheBreaker(repository);
+    const cachebreaker = repository.createCacheBreaker();
     entityResultExpectedResult = 10;
 
-    const unrelatedEntity = computed(() => entity(cachebreaker, { id: 2 }));
+    const unrelatedEntity = computed(() =>
+      cachebreaker.query(entity, { id: 2 }).unwrapOrElse(() => undefined)
+    );
+
+    expect(unrelatedEntity.value).to.equal(undefined);
+    await flushPromises();
 
     // When cachebreaker has seen an unrelated entity, it should not trigger anything
     expect(unrelatedEntity.value).to.deep.equal({
@@ -134,7 +146,13 @@ describe("api", () => {
     });
     expect(entityResultEffectCounter).to.equal(1);
 
-    const cachebrokenEntity = computed(() => entity(cachebreaker, { id: 1 }));
+    const cachebrokenEntity = computed(() =>
+      cachebreaker.query(entity, { id: 1 }).unwrapOrElse(() => undefined)
+    );
+
+    expect(cachebrokenEntity.value).to.deep.equal({ id: 1, value: 5 });
+    expect(entityResultEffectCounter).to.equal(1);
+    await flushPromises();
 
     // When cachebreaker sees a request for the first time, it should force remount
     expect(cachebrokenEntity.value).to.deep.equal({
@@ -145,18 +163,22 @@ describe("api", () => {
 
     entityResultExpectedResult = 20;
 
-    const seenCacheBroken = computed(() => entity(cachebreaker, { id: 1 }));
+    const seenCacheBroken = computed(() =>
+      cachebreaker.query(entity, { id: 1 }).unwrapOrElse(() => undefined)
+    );
     // When cachebreaker sees a request for another time, it should not trigger anything
     expect(seenCacheBroken.value).to.deep.equal({
       id: 1,
       value: 10,
     });
+    await flushPromises();
+    expect(seenCacheBroken.value).to.deep.equal({ id: 1, value: 10 });
     expect(entityResultEffectCounter).to.equal(2);
 
     disconnectEntityResultDisconnect();
   });
 
-  it("invalidate cache", () => {
+  it("invalidate cache", async () => {
     const repositoryCommands = signal<unknown[]>([]);
     class Increment {
       public payload: { id: number };
@@ -167,16 +189,20 @@ describe("api", () => {
 
     const mountIndex: { [id: number]: number } = {};
 
-    const entity = createEntity<{ id: number; value: number }, { id: number }>({
-      mount: ({ parameter }) => {
-        if (parameter.id in mountIndex === false) {
-          mountIndex[parameter.id] = 0;
-        }
-        mountIndex[parameter.id]++;
+    const entity = (parameter: { id: number }) => {
+      if (parameter.id in mountIndex === false) {
+        mountIndex[parameter.id] = 0;
+      }
+      mountIndex[parameter.id]++;
 
-        return signal({ id: parameter.id, value: mountIndex[parameter.id] });
-      },
-      reduce: ({ state, command, parameter }) => {
+      return Promise.resolve({
+        id: parameter.id,
+        value: mountIndex[parameter.id],
+      });
+    };
+    const repository = createRepository(repositoryCommands).addReducer(
+      entity,
+      ({ command, parameter, state }) => {
         if (
           command instanceof Increment &&
           command.payload.id === parameter.id
@@ -184,35 +210,86 @@ describe("api", () => {
           return { id: state.id, value: state.value + 1 };
         }
         return state;
-      },
+      }
+    );
+
+    const entityResult1 = computed(() => repository.query(entity, { id: 1 }));
+    const entityResult2 = computed(() => repository.query(entity, { id: 2 }));
+
+    expect(entityResult1.value.isLoading).to.equal(true);
+    expect(entityResult2.value.isLoading).to.equal(true);
+    await flushPromises();
+
+    expect(entityResult1.value.isLoading).to.equal(false);
+    expect(entityResult2.value.isLoading).to.equal(false);
+    expect(
+      entityResult1.value.unwrapOrElse(() => {
+        throw new Error("not loaded");
+      })
+    ).to.deep.equal({ id: 1, value: 1 });
+    expect(
+      entityResult2.value.unwrapOrElse(() => {
+        throw new Error("not loaded");
+      })
+    ).to.deep.equal({ id: 2, value: 1 });
+    expect(mountIndex[1]).to.equal(1);
+    expect(mountIndex[2]).to.equal(1);
+
+    repository.invalidateCache(entity, { id: 1 });
+
+    expect(mountIndex[1]).to.equal(1);
+    expect(mountIndex[2]).to.equal(1);
+    expect(entityResult1.value.isLoading).to.equal(true);
+    expect(entityResult1.value.unwrapOrElse(() => undefined)).to.deep.equal({
+      id: 1,
+      value: 1,
     });
+    expect(entityResult2.value.isLoading).to.equal(false);
+    await flushPromises();
 
-    const repository = createRepository(repositoryCommands);
+    expect(entityResult1.value.isLoading).to.equal(false);
 
-    const entityResult1 = computed(() => entity(repository, { id: 1 }));
-    const entityResult2 = computed(() => entity(repository, { id: 2 }));
-
-    expect(entityResult1.value.value).to.equal(1);
-    expect(entityResult2.value.value).to.equal(1);
-    expect(mountIndex[1]).to.equal(1);
-    expect(mountIndex[2]).to.equal(1);
-
-    entity.invalidateCache(repository, { id: 1 });
-
-    expect(mountIndex[1]).to.equal(1);
-    expect(mountIndex[2]).to.equal(1);
-    expect(entityResult1.value.value).to.equal(2);
-    expect(entityResult2.value.value).to.equal(1);
+    expect(
+      entityResult1.value.unwrapOrElse(() => {
+        throw new Error("not loaded");
+      })
+    ).to.deep.equal({ id: 1, value: 2 });
+    expect(
+      entityResult2.value.unwrapOrElse(() => {
+        throw new Error("not loaded");
+      })
+    ).to.deep.equal({ id: 2, value: 1 });
     expect(mountIndex[1]).to.equal(2);
     expect(mountIndex[2]).to.equal(1);
 
-    entity.invalidateCache(repository);
+    repository.invalidateCache(entity);
 
     expect(mountIndex[1]).to.equal(2);
     expect(mountIndex[2]).to.equal(1);
+    expect(entityResult1.value.isLoading).to.equal(true);
+    expect(entityResult2.value.isLoading).to.equal(true);
+    expect(entityResult1.value.unwrapOrElse(() => undefined)).to.deep.equal({
+      id: 1,
+      value: 2,
+    });
+    expect(entityResult2.value.unwrapOrElse(() => undefined)).to.deep.equal({
+      id: 2,
+      value: 1,
+    });
+    await flushPromises();
 
-    expect(entityResult1.value.value).to.equal(3);
-    expect(entityResult2.value.value).to.equal(2);
+    expect(entityResult1.value.isLoading).to.equal(false);
+    expect(entityResult2.value.isLoading).to.equal(false);
+    expect(
+      entityResult1.value.unwrapOrElse(() => {
+        throw new Error("not loaded");
+      })
+    ).to.deep.equal({ id: 1, value: 3 });
+    expect(
+      entityResult2.value.unwrapOrElse(() => {
+        throw new Error("not loaded");
+      })
+    ).to.deep.equal({ id: 2, value: 2 });
 
     expect(mountIndex[1]).to.equal(3);
     expect(mountIndex[2]).to.equal(2);
