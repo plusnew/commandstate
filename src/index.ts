@@ -4,47 +4,62 @@ import { effect } from "@preact/signals-core";
 import { batch } from "@preact/signals-core";
 import { computed } from "@preact/signals-core";
 import { signal } from "@preact/signals-core";
+import { Async, Pending, Rejected, Resolved } from "./Async";
 
-type EntityHandler<T, U> = {
-  mount: (context: { parameter: U; state: T | null }) => Signal<T>;
-  reduce: (context: { command: unknown; parameter: U; state: T }) => T;
-};
+export { Async, Pending, Rejected, Resolved } from "./Async";
 
 export type DataProvider = {
-  getState: <T, U>(
-    entityHandler: EntityHandler<T, U>,
-    parameter: U
-  ) => ReadonlySignal<T>;
+  createBranch: (commands: ReadonlySignal<unknown[]>) => DataProvider;
+  createCacheBreaker: () => DataProvider;
+  query: <T, U>(method: (parameter: T) => Promise<U>, parameter: T) => Async<U>;
   invalidateCache: <T, U>(
-    invalidate: boolean,
-    entityHandler: EntityHandler<T, U>,
-    parameter?: U
+    method: (parameter: T) => Promise<U>,
+    parameter?: T
   ) => void;
+};
+
+type PromiseType<T extends Promise<any>> = T extends Promise<infer U>
+  ? U
+  : never;
+
+export type Reducer<T extends (parameter: any) => Promise<any>> = (opt: {
+  parameter: Parameters<T>[0];
+  state: PromiseType<ReturnType<T>>;
+  command: unknown;
+}) => PromiseType<ReturnType<T>>;
+
+type Repository = DataProvider & {
+  addReducer: <T extends (parameter: any) => any>(
+    method: T,
+    reducer: Reducer<T>
+  ) => Repository;
 };
 
 export function createRepository(
   commands: ReadonlySignal<unknown[]>
-): DataProvider {
+): Repository {
   const dataProviderState = new Map<
-    EntityHandler<any, any>,
+    (parameter: any) => Promise<any>,
     {
       [request: string]: {
-        signal: Signal<Signal<any>>;
+        signal: Signal<any>;
         cacheValid: Signal<boolean>;
         index: number;
       };
     }
   >();
 
-  const getState = <T, U>(
-    entityHandler: EntityHandler<T, U>,
-    parameter: U
-  ): ReadonlySignal<T> => {
-    let dataProviderStateValue = dataProviderState.get(entityHandler);
+  const reducers = new Map<(parameter: any) => Promise<any>, Reducer<any>>();
+
+  const query = <T, U>(
+    api: (parameter: T) => Promise<U>,
+    parameter: T
+  ): Async<U> => {
+    let dataProviderStateValue = dataProviderState.get(api);
 
     if (dataProviderStateValue === undefined) {
       dataProviderStateValue = {};
-      dataProviderState.set(entityHandler, dataProviderStateValue);
+      dataProviderState.set(api, dataProviderStateValue);
     }
 
     const serializedParameter = JSON.stringify(parameter); // @TODO improve serializer, stringify doesn always produce the same results in case of different orders
@@ -53,27 +68,41 @@ export function createRepository(
       const dataProviderStateValueRequest = (dataProviderStateValue[
         serializedParameter
       ] = {
-        signal: signal(
-          entityHandler.mount({
-            parameter: parameter,
-            state: null,
-          })
-        ),
+        signal: signal(Pending<U>()),
         cacheValid: signal(true),
         index: commands.peek().length,
       });
 
+      api(parameter)
+        .then((response) => {
+          dataProviderStateValueRequest.signal.value = Resolved(response);
+        })
+        .catch((error) => {
+          // @TODO add scheduler
+          dataProviderStateValueRequest.signal.value = Rejected(error);
+        });
+
       effect(() =>
         batch(() => {
-          while (dataProviderStateValueRequest.index < commands.value.length) {
-            dataProviderStateValueRequest.signal.value.value =
-              entityHandler.reduce({
-                command: commands.value[dataProviderStateValueRequest.index],
-                parameter: parameter,
-                state: dataProviderStateValueRequest.signal.peek().peek(),
-              });
+          const reducer: Reducer<(parameter: T) => Promise<U>> | undefined =
+            reducers.get(api);
 
-            dataProviderStateValueRequest.index++;
+          if (reducer) {
+            while (
+              dataProviderStateValueRequest.index < commands.value.length
+            ) {
+              dataProviderStateValueRequest.signal.value =
+                dataProviderStateValueRequest.signal.value.map((state) =>
+                  reducer({
+                    command:
+                      commands.value[dataProviderStateValueRequest.index],
+                    parameter,
+                    state,
+                  })
+                );
+
+              dataProviderStateValueRequest.index++;
+            }
           }
         })
       );
@@ -87,145 +116,156 @@ export function createRepository(
       });
       dataProviderStateValue[serializedParameter].index =
         commands.peek().length;
+      const currentValue =
+        dataProviderStateValue[serializedParameter].signal.peek();
       dataProviderStateValue[serializedParameter].signal.value =
-        entityHandler.mount({
-          parameter: parameter,
-          state: dataProviderStateValue[serializedParameter].signal
-            .peek()
-            .peek(),
-        });
+        Pending().flatMap(() => currentValue);
     }
 
     dataProviderStateValue[serializedParameter].cacheValid.value;
     return dataProviderStateValue[serializedParameter].signal.value;
   };
 
-  function invalidateCache<T, U>(
-    invalidate: boolean,
-    entityHandler: EntityHandler<T, U>,
-    parameter?: U
-  ) {
-    if (invalidate) {
-      const dataProviderStateValue = dataProviderState.get(entityHandler);
+  function invalidateCache<T, U>(api: (parameter: T) => U, parameter?: T) {
+    const dataProviderStateValue = dataProviderState.get(api);
 
-      if (dataProviderStateValue !== undefined) {
-        if (arguments.length > 2) {
-          const serializedParameter = JSON.stringify(parameter); // @TODO improve serializer, stringify doesn always produce the same results in case of different orders
+    if (dataProviderStateValue !== undefined) {
+      if (arguments.length > 2) {
+        const serializedParameter = JSON.stringify(parameter); // @TODO improve serializer, stringify doesn always produce the same results in case of different orders
 
-          if (serializedParameter in dataProviderStateValue) {
+        if (serializedParameter in dataProviderStateValue) {
+          dataProviderStateValue[serializedParameter].cacheValid.value = false;
+        }
+      } else {
+        batch(() => {
+          for (const serializedParameter in dataProviderStateValue) {
             dataProviderStateValue[serializedParameter].cacheValid.value =
               false;
           }
-        } else {
-          batch(() => {
-            for (const serializedParameter in dataProviderStateValue) {
-              dataProviderStateValue[serializedParameter].cacheValid.value =
-                false;
-            }
-          });
-        }
+        });
       }
     }
   }
 
-  return {
-    getState,
+  const repostory: Repository = {
+    createBranch(commands) {
+      return createBranch(repostory, reducers, commands);
+    },
+    createCacheBreaker() {
+      return createCacheBreaker(repostory, reducers);
+    },
+    query,
     invalidateCache,
+    addReducer(api, reducer) {
+      reducers.set(api, reducer);
+      return repostory;
+    },
   };
+
+  return repostory;
 }
 
-export function createBranch(
+function createBranch(
   dataProvider: DataProvider,
+  reducers: Map<(parameter: any) => Promise<any>, Reducer<any>>,
   commands: ReadonlySignal<unknown[]>
 ): DataProvider {
   const dataProviderState = new Map<
-    EntityHandler<any, any>,
+    (parameter: any) => Promise<any>,
     { [request: string]: Signal<any> }
   >();
 
-  const getState = <T, U>(
-    entityHandler: EntityHandler<T, U>,
-    parameter: U
-  ): ReadonlySignal<T> => {
-    let dataProviderStateValue = dataProviderState.get(entityHandler);
+  const query = <T, U>(
+    api: (parameter: T) => Promise<U>,
+    parameter: T
+  ): Async<U> => {
+    let dataProviderStateValue = dataProviderState.get(api);
 
     if (dataProviderStateValue === undefined) {
       dataProviderStateValue = {};
-      dataProviderState.set(entityHandler, dataProviderStateValue);
+      dataProviderState.set(api, dataProviderStateValue);
     }
 
     const serializedParameter = JSON.stringify(parameter); // @TODO improve serializer, stringify doesn always produce the same results in case of different orders
 
     if (serializedParameter in dataProviderStateValue === false) {
       dataProviderStateValue[serializedParameter] = computed(() => {
-        const value = dataProvider.getState(entityHandler, parameter).value;
+        const value = dataProvider.query(api, parameter);
 
-        return commands.value.reduce<T>(
-          (accumulator, command) =>
-            entityHandler.reduce({
-              command,
-              parameter: parameter,
-              state: accumulator,
-            }),
-          value
+        const reducer: Reducer<(parameter: T) => Promise<U>> | undefined =
+          reducers.get(api);
+        if (reducer === undefined) {
+          return value;
+        }
+
+        return value.map((value) =>
+          commands.value.reduce<U>(
+            (accumulator, command) =>
+              reducer({
+                command,
+                parameter,
+                state: accumulator,
+              }),
+            value
+          )
         );
       });
     }
-    return dataProviderStateValue[serializedParameter];
+    return dataProviderStateValue[serializedParameter].value;
   };
 
-  return {
-    getState,
+  const branch: DataProvider = {
+    query,
+    createBranch(commands) {
+      return createBranch(branch, reducers, commands);
+    },
+    createCacheBreaker() {
+      return createCacheBreaker(branch, reducers);
+    },
     invalidateCache: dataProvider.invalidateCache,
   };
+
+  return branch;
 }
 
-export function createCacheBreaker(dataProvider: DataProvider): DataProvider {
-  const cache = new Map<EntityHandler<any, any>, string[]>();
+function createCacheBreaker(
+  dataProvider: DataProvider,
+  reducers: Map<(parameter: any) => Promise<any>, Reducer<any>>
+): DataProvider {
+  const cache = new Map<(parameter: any) => Promise<any>, string[]>();
   function invalidateCache<T, U>(
-    invalidate: boolean,
-    entityHandler: EntityHandler<T, U>,
-    parameter?: U
+    api: (parameter: T) => Promise<U>,
+    parameter?: T
   ) {
     const serializedParameter = JSON.stringify(parameter); // @TODO improve serializer, stringify doesn always produce the same results in case of different orders
-    let cacheValue = cache.get(entityHandler);
+    let cacheValue = cache.get(api);
 
     if (cacheValue === undefined) {
       cacheValue = [];
-      cache.set(entityHandler, cacheValue);
+      cache.set(api, cacheValue);
     }
 
     const hasSeenRequest = cacheValue.includes(serializedParameter);
     if (hasSeenRequest === false) {
-      invalidate = true;
       cacheValue.push(serializedParameter);
     }
-    if (arguments.length > 2) {
-      dataProvider.invalidateCache(invalidate, entityHandler, parameter);
+    if (arguments.length > 1) {
+      dataProvider.invalidateCache(api, parameter);
     } else {
-      dataProvider.invalidateCache(invalidate, entityHandler);
+      dataProvider.invalidateCache(api);
     }
   }
 
-  return {
+  const cacheBreaker: DataProvider = {
     invalidateCache: invalidateCache,
-    getState: dataProvider.getState,
-  };
-}
-
-export function createEntity<T, U>(entityHandler: EntityHandler<T, U>) {
-  const get = function (this: any, dataProvider: DataProvider, parameter: U) {
-    dataProvider.invalidateCache(false, entityHandler, parameter);
-
-    return dataProvider.getState<T, U>(entityHandler, parameter).value;
+    createBranch(commands) {
+      return createBranch(cacheBreaker, reducers, commands);
+    },
+    createCacheBreaker() {
+      return createCacheBreaker(cacheBreaker, reducers);
+    },
+    query: dataProvider.query,
   };
 
-  get.invalidateCache = function (dataProvider: DataProvider, parameter?: U) {
-    if (arguments.length > 1) {
-      dataProvider.invalidateCache(true, entityHandler, parameter as U);
-    } else {
-      dataProvider.invalidateCache(true, entityHandler);
-    }
-  };
-  return get;
+  return cacheBreaker;
 }
